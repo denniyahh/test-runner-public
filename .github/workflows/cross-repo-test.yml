@@ -1,0 +1,1426 @@
+name: Usain Native Tests
+run-name: usain-${{ inputs.run_token }}
+
+"on":
+  workflow_dispatch:
+    inputs:
+      run_token: { required: true, type: string }
+      expected_sha: { required: true, type: string }
+      expected_workflow_sha: { required: true, type: string }
+      target_repo: { required: true, type: string }
+      target_branch: { required: true, type: string }
+      target_source_ref: { required: true, type: string }
+      cmd: { required: true, type: string }
+      shards: { required: true, type: string }
+      runner_label: { required: true, type: string }
+      container_kind: { required: true, type: string }
+      container_image: { required: false, default: "", type: string }
+      setup_cmd: { required: false, default: "", type: string }
+      list_cmd: { required: false, default: "", type: string }
+      identity_format: { required: false, default: "", type: string }
+
+permissions: {}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.validate.outputs.matrix }}
+      runner_label: ${{ steps.validate.outputs.runner_label }}
+      target_repo: ${{ steps.validate.outputs.target_repo }}
+      target_branch: ${{ steps.validate.outputs.target_branch }}
+      identity_reporting: ${{ steps.validate.outputs.identity_reporting }}
+    steps:
+      - name: Verify reviewed workflow revision
+        shell: bash
+        env:
+          USAIN_EXPECTED_WORKFLOW_SHA: ${{ inputs.expected_workflow_sha }}
+          USAIN_WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$USAIN_EXPECTED_WORKFLOW_SHA" =~ ^[a-fA-F0-9]{40}$ ]]
+          [[ "$USAIN_WORKFLOW_SHA" == "$USAIN_EXPECTED_WORKFLOW_SHA" ]]
+      - name: Validate inputs and build matrix
+        id: validate
+        shell: bash
+        env:
+          USAIN_VALIDATION_PROFILE: central-public
+          USAIN_TARGET_REPO: ${{ inputs.target_repo }}
+          USAIN_TARGET_BRANCH: ${{ inputs.target_branch }}
+          USAIN_EVENT_REPOSITORY: ${{ github.repository }}
+          USAIN_EVENT_PRIVATE: ${{ github.event.repository.private }}
+          USAIN_RUN_TOKEN: ${{ inputs.run_token }}
+          USAIN_EXPECTED_SHA: ${{ inputs.expected_sha }}
+          USAIN_EXPECTED_WORKFLOW_SHA: ${{ inputs.expected_workflow_sha }}
+          USAIN_TARGET_SOURCE_REF: ${{ inputs.target_source_ref }}
+          USAIN_TEST_CMD: ${{ inputs.cmd }}
+          USAIN_LIST_CMD: ${{ inputs.list_cmd }}
+          USAIN_IDENTITY_FORMAT: ${{ inputs.identity_format }}
+          USAIN_SHARDS: ${{ inputs.shards }}
+          USAIN_RUNNER_LABEL: ${{ inputs.runner_label }}
+          USAIN_CONTAINER_KIND: ${{ inputs.container_kind }}
+          USAIN_CONTAINER_IMAGE: ${{ inputs.container_image }}
+          USAIN_SETUP_CMD: ${{ inputs.setup_cmd }}
+        run: |
+          cat > "$RUNNER_TEMP/usain-run.sh" <<'USAIN_RUN_SH'
+          # USAIN_RUN_SH_BEGIN
+          #!/bin/bash
+          set -euo pipefail
+          export LC_ALL=C
+          
+          readonly bootstrap_image='ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391'
+          
+          fail() { printf 'usain workflow validation: %s\n' "$1" >&2; exit 1; }
+          
+          single_line() { [[ $1 != *$'\n'* && $1 != *$'\r'* ]]; }
+          
+          wrapper_fail() { fail "$1; see docs/MAC-WRAPPER.md for the supported wrapper contract"; }
+          
+          valid_setup_path() {
+              local remaining=$1 component current=$USAIN_WORKLOAD
+              [[ -n $remaining && $remaining != /* && $remaining != */ && $remaining != *//* ]] || return 1
+              while [[ $remaining == */* ]]; do
+                  component=${remaining%%/*}; remaining=${remaining#*/}
+                  [[ -n $component && $component != . && $component != .. ]] || return 1
+                  current=$current/$component
+                  [[ ! -L $current && -d $current ]] || return 1
+              done
+              [[ -n $remaining && $remaining != . && $remaining != .. ]] || return 1
+              current=$current/$remaining
+              [[ ! -L $current && -f $current ]]
+          }
+          
+          valid_repo_slug() {
+              local value=$1 owner repo
+              REPO_SLUG_ERROR=shape
+              REPO_SLUG_CANONICAL=''
+              [[ $value == */* && $value != */*/* ]] || return 1
+              owner=${value%%/*}; repo=${value#*/}
+              REPO_SLUG_ERROR=owner
+              [[ ${#owner} -ge 1 && ${#owner} -le 39 ]] || return 1
+              [[ $owner =~ ^[A-Za-z0-9][A-Za-z0-9-]*[A-Za-z0-9]$ || $owner =~ ^[A-Za-z0-9]$ ]] || return 1
+              [[ $owner != *--* ]] || return 1
+              REPO_SLUG_ERROR=suffix
+              [[ ${repo,,} != *.git ]] || return 1
+              REPO_SLUG_ERROR=repository
+              [[ ${#repo} -ge 1 && ${#repo} -le 100 ]] || return 1
+              [[ $repo =~ ^[A-Za-z0-9._-]+$ && $repo != . && $repo != .. ]] || return 1
+              REPO_SLUG_CANONICAL=${owner,,}/${repo,,}
+          }
+          
+          validate_profile() {
+              local target=${USAIN_TARGET_REPO:-} event=${USAIN_EVENT_REPOSITORY:-} owner
+              valid_repo_slug "$target" || fail "target_repo ${REPO_SLUG_ERROR}; expected owner/repository such as denniyahh/github"
+              target=$REPO_SLUG_CANONICAL
+              valid_repo_slug "$event" || fail "event_repository ${REPO_SLUG_ERROR}; expected owner/repository such as denniyahh/github"
+              event=$REPO_SLUG_CANONICAL
+              case ${USAIN_VALIDATION_PROFILE:-} in
+                  native)
+                      [[ $target == "$event" ]] || fail native_target_repo
+                      ;;
+                  central-public)
+                      [[ $event == denniyahh/test-runner-public && ${USAIN_EVENT_PRIVATE:-} == false ]] || fail public_runner
+                      ;;
+                  central-private)
+                      [[ $event == denniyahhco/test-runner && ${USAIN_EVENT_PRIVATE:-} == true ]] || fail private_runner
+                      owner=${target%%/*}
+                      case $owner in denniyahh|denniyahhco) ;; *) fail private_target_owner ;; esac
+                      ;;
+                  *) fail validation_profile ;;
+              esac
+              USAIN_CANONICAL_TARGET_REPO=$target
+          }
+          
+          pinned_image() {
+              local image=$1 last tag digest
+              [[ $image =~ ^[A-Za-z0-9][A-Za-z0-9._:/@-]*$ ]] || return 1
+              if [[ $image == *@* ]]; then
+                  digest=${image#*@sha256:}
+                  [[ $image == *@sha256:* && ${#digest} == 64 && $digest =~ ^[a-fA-F0-9]{64}$ ]]
+                  return
+              fi
+              last=${image##*/}; [[ $last == *:* ]] || return 1; tag=${last##*:}
+              [[ -n $tag && $tag != [Ll][Aa][Tt][Ee][Ss][Tt] && $tag != *:* ]]
+          }
+          
+          validate_common() {
+              single_line "${USAIN_SETUP_CMD:-}" || fail setup_cmd
+              [[ ${USAIN_EXPECTED_SHA:-} =~ ^[a-fA-F0-9]{40}$ ]] || fail expected_sha
+              [[ ${USAIN_EXPECTED_WORKFLOW_SHA:-} =~ ^[a-fA-F0-9]{40}$ ]] || fail expected_workflow_sha
+              single_line "${USAIN_TARGET_SOURCE_REF:-}" || fail target_source_ref
+              [[ ${USAIN_TARGET_SOURCE_REF:-} == refs/heads/?* ]] || fail target_source_ref
+              git check-ref-format "${USAIN_TARGET_SOURCE_REF:-}" >/dev/null 2>&1 || fail target_source_ref
+              [[ ${USAIN_RUN_TOKEN:-} =~ ^[a-f0-9]{8}-[a-f0-9]{4}-[1-5][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$ ]] || fail run_token
+              [[ -n ${USAIN_TEST_CMD//[[:space:]]/} ]] || fail cmd
+              [[ ${USAIN_SHARDS:-} =~ ^([1-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-6])$ ]] || fail shards
+              case ${USAIN_RUNNER_LABEL:-} in
+                  ubuntu-latest|ubuntu-22.04|ubuntu-24.04|ubuntu-26.04|ubuntu-slim|ubuntu-22.04-arm|ubuntu-24.04-arm|ubuntu-26.04-arm) ;;
+                  *) fail runner_label ;;
+              esac
+              case ${USAIN_CONTAINER_KIND:-} in
+                  wrapper)
+                      if [[ ${USAIN_ENV_RESOLVED:-0} == 1 ]]; then
+                          pinned_image "${USAIN_CONTAINER_IMAGE:-}" || fail wrapper_image
+                      else
+                          [[ -z ${USAIN_CONTAINER_IMAGE:-} && -z ${USAIN_SETUP_CMD:-} ]] || fail wrapper_fields
+                      fi
+                      ;;
+                  devcontainer-image) pinned_image "${USAIN_CONTAINER_IMAGE:-}" || fail container_image; [[ -z ${USAIN_SETUP_CMD:-} ]] || fail devcontainer_setup ;;
+                  suite-image) pinned_image "${USAIN_CONTAINER_IMAGE:-}" || fail container_image ;;
+                  *) fail container_kind ;;
+              esac
+          }
+          
+          validate_reporting() {
+              single_line "${USAIN_LIST_CMD:-}" || fail list_cmd
+              single_line "${USAIN_IDENTITY_FORMAT:-}" || fail identity_format
+              if [[ -z ${USAIN_LIST_CMD:-} && -z ${USAIN_IDENTITY_FORMAT:-} ]]; then
+                  [[ ${USAIN_SHARDS:-} == 1 ]] || fail identity_reporting
+                  USAIN_IDENTITY_REPORTING=false
+              else
+                  [[ -n ${USAIN_LIST_CMD//[[:space:]]/} ]] || fail list_cmd
+                  [[ ${USAIN_IDENTITY_FORMAT:-} == nul-v1 ]] || fail identity_format
+                  USAIN_IDENTITY_REPORTING=true
+              fi
+              export USAIN_IDENTITY_REPORTING
+          }
+          
+          prepare() {
+              validate_profile
+              validate_common
+              validate_reporting
+              local branch=''
+              if [[ $USAIN_VALIDATION_PROFILE != native ]]; then
+                  branch=${USAIN_TARGET_BRANCH:-}
+                  case $branch in
+                      refs/heads/*) branch=${branch#refs/heads/} ;;
+                      refs/*) fail target_branch ;;
+                  esac
+                  [[ $branch =~ ^[A-Za-z0-9._/-]+$ && $branch != refs/* ]] || fail target_branch
+                  git check-ref-format --branch "$branch" >/dev/null 2>&1 || fail target_branch
+              fi
+              local matrix='{"include":[' comma='' index
+              for ((index=0; index<USAIN_SHARDS; index++)); do
+                  matrix+="${comma}{\"index\":${index},\"count\":${USAIN_SHARDS}}"; comma=,
+              done
+              matrix+=']}'
+              printf 'target_repo=%s\n' "$USAIN_CANONICAL_TARGET_REPO" >> "${GITHUB_OUTPUT:?}"
+              if [[ -n $branch ]]; then
+                  printf 'target_branch=refs/heads/%s\n' "$branch" >> "${GITHUB_OUTPUT:?}"
+              fi
+              printf 'matrix=%s\nrunner_label=%s\nidentity_reporting=%s\n' \
+                  "$matrix" "$USAIN_RUNNER_LABEL" "$USAIN_IDENTITY_REPORTING" >> "${GITHUB_OUTPUT:?}"
+          }
+          
+          resolve() {
+              validate_common
+              validate_reporting
+              if [[ $USAIN_CONTAINER_KIND == wrapper ]]; then select_wrapper; fi
+              valid_repo_slug "${USAIN_TARGET_REPO:-}" || fail "target_repo ${REPO_SLUG_ERROR}"
+              local target=$REPO_SLUG_CANONICAL source_ref=$USAIN_TARGET_SOURCE_REF source_ref_digest
+              source_ref_digest=$(
+                  printf '%08x%s%08x%s' "${#target}" "$target" "${#source_ref}" "$source_ref" | sha256sum
+              )
+              source_ref_digest=${source_ref_digest%% *}
+              [[ $source_ref_digest =~ ^[a-f0-9]{64}$ ]] || fail source_ref_digest
+              printf 'container_image=%s\nsetup_cmd=%s\nsource_ref_digest=%s\n' \
+                  "$USAIN_CONTAINER_IMAGE" "$USAIN_SETUP_CMD" "$source_ref_digest" >> "${GITHUB_OUTPUT:?}"
+          }
+          
+          report_path() {
+              local path=${USAIN_TEST_IDENTITIES:-} parent
+              [[ $path == */identities.nul && $path != */../* && $path != */./* ]] || fail identities_path
+              parent=${path%/identities.nul}
+              [[ -n $parent && $parent != "$path" ]] || fail identities_path
+              mkdir -p -- "$parent"
+              chmod 700 -- "$parent"
+              [[ -d $parent && ! -L $parent ]] || fail identities_path
+              : > "$path"
+              [[ -f $path && ! -L $path ]] || fail identities_path
+              USAIN_REPORT_DIRECTORY=$parent
+              export USAIN_REPORT_DIRECTORY
+          }
+          
+          discover() {
+              validate_common
+              validate_reporting
+              [[ $USAIN_IDENTITY_REPORTING == true ]] || fail identity_reporting
+              [[ -d ${USAIN_WORKLOAD:?} && ! -e $USAIN_WORKLOAD/.git && ! -L $USAIN_WORKLOAD/.git ]] || fail workload_git
+              report_path
+              export USAIN_LIST_CMD USAIN_SETUP_CMD USAIN_CONTAINER_KIND
+              docker run --rm --network none --read-only \
+                  --mount "type=bind,src=$USAIN_WORKLOAD,dst=/workspace,readonly" \
+                  --mount "type=bind,src=${USAIN_CACHE:?},dst=/usain-cache" \
+                  --mount "type=bind,src=$USAIN_REPORT_DIRECTORY,dst=/usain-report" \
+                  --workdir /workspace --env USAIN_LIST_CMD --env USAIN_SETUP_CMD \
+                  --env USAIN_CONTAINER_KIND --env USAIN_TEST_IDENTITIES=/usain-report/identities.nul \
+                  "$USAIN_CONTAINER_IMAGE" /bin/bash -lc '
+                      set -euo pipefail
+                      case $USAIN_CONTAINER_KIND in
+                        wrapper) [[ -z $USAIN_SETUP_CMD ]] || source "/workspace/$USAIN_SETUP_CMD" ;;
+                        suite-image) [[ -z $USAIN_SETUP_CMD ]] || /bin/bash -lc "$USAIN_SETUP_CMD" ;;
+                        devcontainer-image) [[ -z $USAIN_SETUP_CMD ]] ;;
+                        *) exit 1 ;;
+                      esac
+                      cd /workspace
+                      exec /bin/bash -lc "$USAIN_LIST_CMD"
+                  '
+              [[ -f $USAIN_TEST_IDENTITIES && ! -L $USAIN_TEST_IDENTITIES ]] || fail identities_missing
+          }
+          
+          select_wrapper() {
+              local selection=$USAIN_RUNNER_TEMP/usain-wrapper-selection helper=$USAIN_RUNNER_TEMP/usain-select-image
+              mkdir -m 700 -- "$selection"
+              cat > "$helper" <<'HELPER'
+          #!/bin/bash
+          set -euo pipefail
+          [[ $# -ge 1 && $# -le 2 ]]
+          printf '%s\n%s\n' "$1" "${2:-}" > /selection/result
+          HELPER
+              chmod 700 "$helper"
+              if ! docker run --rm --network none --read-only \
+                  --mount "type=bind,src=$USAIN_WORKLOAD,dst=/workspace,readonly" \
+                  --mount "type=bind,src=$selection,dst=/selection" \
+                  --mount "type=bind,src=$helper,dst=/usain/select-image,readonly" \
+                  --workdir /workspace --env USAIN_MAC_LAUNCH=/usain/select-image \
+                  "$bootstrap_image" /bin/bash scripts/check-in-container.sh --usain-mac; then
+                  wrapper_fail wrapper_selection
+              fi
+              [[ -f $selection/result && ! -L $selection/result ]] || wrapper_fail wrapper_selection
+              mapfile -t selected < "$selection/result"; [[ ${#selected[@]} -eq 2 ]] || wrapper_fail wrapper_selection
+              USAIN_CONTAINER_IMAGE=${selected[0]}; USAIN_SETUP_CMD=${selected[1]}
+              pinned_image "$USAIN_CONTAINER_IMAGE" || wrapper_fail wrapper_image
+              if [[ -n $USAIN_SETUP_CMD ]]; then
+                  valid_setup_path "$USAIN_SETUP_CMD" || wrapper_fail wrapper_setup
+              fi
+              export USAIN_CONTAINER_IMAGE USAIN_SETUP_CMD
+          }
+          
+          shard() {
+              validate_common
+              validate_reporting
+              [[ ${USAIN_SHARD_INDEX:-} =~ ^(0|[1-9][0-9]*)$ ]] || fail shard_index
+              [[ ${USAIN_SHARD_COUNT:-} == "$USAIN_SHARDS" ]] || fail shard_count
+              (( USAIN_SHARD_INDEX < USAIN_SHARD_COUNT )) || fail shard_index
+              [[ $(git -C "${GITHUB_WORKSPACE:?}" rev-parse HEAD) == "$USAIN_EXPECTED_SHA" ]] || fail wrong_sha
+              [[ -d ${USAIN_WORKLOAD:?} && ! -e $USAIN_WORKLOAD/.git && ! -L $USAIN_WORKLOAD/.git ]] || fail workload_git
+              [[ $USAIN_WORKLOAD != "$GITHUB_WORKSPACE" ]] || fail workload_alias
+              if [[ $USAIN_CONTAINER_KIND == wrapper && ${USAIN_ENV_RESOLVED:-0} != 1 ]]; then select_wrapper; fi
+              local -a report_args=()
+              if [[ $USAIN_IDENTITY_REPORTING == true ]]; then
+                  report_path
+                  report_args=(
+                      --mount "type=bind,src=$USAIN_REPORT_DIRECTORY,dst=/usain-report"
+                      --env USAIN_TEST_IDENTITIES=/usain-report/identities.nul
+                  )
+              fi
+              export USAIN_SHARD_INDEX USAIN_SHARD_COUNT USAIN_TEST_CMD USAIN_SETUP_CMD USAIN_CONTAINER_KIND
+              docker run --rm --network none --read-only \
+                  --mount "type=bind,src=$USAIN_WORKLOAD,dst=/workspace" \
+                  --mount "type=bind,src=${USAIN_CACHE:?},dst=/usain-cache" --workdir /workspace \
+                  "${report_args[@]}" \
+                  --env USAIN_SHARD_INDEX --env USAIN_SHARD_COUNT --env USAIN_TEST_CMD \
+                  --env USAIN_SETUP_CMD --env USAIN_CONTAINER_KIND \
+                  "$USAIN_CONTAINER_IMAGE" /bin/bash -lc '
+                      set -euo pipefail
+                      case $USAIN_CONTAINER_KIND in
+                        wrapper) [[ -z $USAIN_SETUP_CMD ]] || source "/workspace/$USAIN_SETUP_CMD" ;;
+                        suite-image) [[ -z $USAIN_SETUP_CMD ]] || /bin/bash -lc "$USAIN_SETUP_CMD" ;;
+                        devcontainer-image) [[ -z $USAIN_SETUP_CMD ]] ;;
+                        *) exit 1 ;;
+                      esac
+                      cd /workspace
+                      exec /bin/bash -lc "$USAIN_TEST_CMD"
+                  '
+          }
+          
+          case ${1:-} in prepare) prepare ;; resolve) resolve ;; discover) discover ;; shard) shard ;; *) fail mode ;; esac
+          # USAIN_RUN_SH_END
+          USAIN_RUN_SH
+          chmod 700 "$RUNNER_TEMP/usain-run.sh"
+          "$RUNNER_TEMP/usain-run.sh" prepare
+      - name: Validate anonymous public runner and source identity
+        shell: bash
+        env:
+          USAIN_EVENT_REPOSITORY: ${{ github.repository }}
+          USAIN_EVENT_PRIVATE: ${{ github.event.repository.private }}
+          USAIN_TARGET_REPO: ${{ inputs.target_repo }}
+          USAIN_TARGET_BRANCH: ${{ inputs.target_branch }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          [[ "$USAIN_EVENT_REPOSITORY" == denniyahh/test-runner-public ]]
+          [[ "$USAIN_EVENT_PRIVATE" == false ]]
+          [[ "$USAIN_TARGET_REPO" == "${USAIN_TARGET_REPO,,}" ]]
+          [[ "$USAIN_TARGET_REPO" == */* && "$USAIN_TARGET_REPO" != */*/* ]]
+          owner=${USAIN_TARGET_REPO%%/*}; repo=${USAIN_TARGET_REPO#*/}
+          [[ ${#owner} -ge 1 && ${#owner} -le 39 && ${#repo} -ge 1 && ${#repo} -le 100 ]]
+          [[ "$owner" =~ ^[a-z0-9][a-z0-9-]*[a-z0-9]$ || "$owner" =~ ^[a-z0-9]$ ]]
+          [[ "$owner" != *--* ]]
+          [[ "$repo" =~ ^[a-z0-9._-]+$ && "$repo" != . && "$repo" != .. && "$repo" != *.git ]]
+          [[ "$USAIN_TARGET_BRANCH" =~ ^refs/heads/[A-Za-z0-9._/-]+$ ]]
+          [[ "$USAIN_TARGET_BRANCH" != *..* ]]
+      - name: Fetch exact public source anonymously
+        shell: bash
+        env:
+          USAIN_TARGET_REPO: ${{ inputs.target_repo }}
+          USAIN_TARGET_BRANCH: ${{ inputs.target_branch }}
+          USAIN_EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          set -euo pipefail
+          isolated_home=$RUNNER_TEMP/usain-anonymous-home
+          mkdir -m 700 -- "$isolated_home"
+          public_git() {
+            env -i HOME="$isolated_home" PATH=/usr/bin:/bin \
+              GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 \
+              git -C "$GITHUB_WORKSPACE" -c credential.helper= -c http.extraheader= \
+              -c core.hooksPath=/dev/null "$@"
+          }
+          public_git init --quiet --template=
+          public_git fetch --no-tags --depth=1 \
+            "https://github.com/${USAIN_TARGET_REPO}.git" "$USAIN_TARGET_BRANCH"
+          fetched_sha=$(public_git rev-parse FETCH_HEAD)
+          [[ "$fetched_sha" == "$USAIN_EXPECTED_SHA" ]]
+          public_git checkout --detach --force "$USAIN_EXPECTED_SHA"
+      - name: Verify exact source before caches or workload
+        shell: bash
+        env:
+          USAIN_EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          set -euo pipefail
+          [[ $(git rev-parse HEAD) == "$USAIN_EXPECTED_SHA" ]]
+          git config --local --null --list | sha256sum > "$RUNNER_TEMP/usain-git-config.before"
+      - name: Materialize Git-free writable workload
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf -- "$RUNNER_TEMP/usain-workload"
+          mkdir -m 700 -- "$RUNNER_TEMP/usain-workload"
+          tar --exclude=.git -cf - . | tar -xf - -C "$RUNNER_TEMP/usain-workload"
+          [[ ! -e "$RUNNER_TEMP/usain-workload/.git" ]]
+      - name: Resolve validated preparation environment
+        id: prepare-resolve
+        shell: bash
+        env:
+          USAIN_EXPECTED_SHA: ${{ inputs.expected_sha }}
+          USAIN_TARGET_REPO: ${{ inputs.target_repo }}
+          USAIN_EXPECTED_WORKFLOW_SHA: ${{ inputs.expected_workflow_sha }}
+          USAIN_TARGET_SOURCE_REF: ${{ inputs.target_source_ref }}
+          USAIN_TEST_CMD: ${{ inputs.cmd }}
+          USAIN_LIST_CMD: ${{ inputs.list_cmd }}
+          USAIN_IDENTITY_FORMAT: ${{ inputs.identity_format }}
+          USAIN_SHARDS: ${{ inputs.shards }}
+          USAIN_RUN_TOKEN: ${{ inputs.run_token }}
+          USAIN_RUNNER_LABEL: ${{ inputs.runner_label }}
+          USAIN_CONTAINER_KIND: ${{ inputs.container_kind }}
+          USAIN_CONTAINER_IMAGE: ${{ inputs.container_image }}
+          USAIN_SETUP_CMD: ${{ inputs.setup_cmd }}
+          USAIN_WORKLOAD: ${{ runner.temp }}/usain-workload
+          USAIN_RUNNER_TEMP: ${{ runner.temp }}
+        run: |
+          cat > "$RUNNER_TEMP/usain-run.sh" <<'USAIN_RUN_SH'
+          # USAIN_RUN_SH_BEGIN
+          #!/bin/bash
+          set -euo pipefail
+          export LC_ALL=C
+          
+          readonly bootstrap_image='ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391'
+          
+          fail() { printf 'usain workflow validation: %s\n' "$1" >&2; exit 1; }
+          
+          single_line() { [[ $1 != *$'\n'* && $1 != *$'\r'* ]]; }
+          
+          wrapper_fail() { fail "$1; see docs/MAC-WRAPPER.md for the supported wrapper contract"; }
+          
+          valid_setup_path() {
+              local remaining=$1 component current=$USAIN_WORKLOAD
+              [[ -n $remaining && $remaining != /* && $remaining != */ && $remaining != *//* ]] || return 1
+              while [[ $remaining == */* ]]; do
+                  component=${remaining%%/*}; remaining=${remaining#*/}
+                  [[ -n $component && $component != . && $component != .. ]] || return 1
+                  current=$current/$component
+                  [[ ! -L $current && -d $current ]] || return 1
+              done
+              [[ -n $remaining && $remaining != . && $remaining != .. ]] || return 1
+              current=$current/$remaining
+              [[ ! -L $current && -f $current ]]
+          }
+          
+          valid_repo_slug() {
+              local value=$1 owner repo
+              REPO_SLUG_ERROR=shape
+              REPO_SLUG_CANONICAL=''
+              [[ $value == */* && $value != */*/* ]] || return 1
+              owner=${value%%/*}; repo=${value#*/}
+              REPO_SLUG_ERROR=owner
+              [[ ${#owner} -ge 1 && ${#owner} -le 39 ]] || return 1
+              [[ $owner =~ ^[A-Za-z0-9][A-Za-z0-9-]*[A-Za-z0-9]$ || $owner =~ ^[A-Za-z0-9]$ ]] || return 1
+              [[ $owner != *--* ]] || return 1
+              REPO_SLUG_ERROR=suffix
+              [[ ${repo,,} != *.git ]] || return 1
+              REPO_SLUG_ERROR=repository
+              [[ ${#repo} -ge 1 && ${#repo} -le 100 ]] || return 1
+              [[ $repo =~ ^[A-Za-z0-9._-]+$ && $repo != . && $repo != .. ]] || return 1
+              REPO_SLUG_CANONICAL=${owner,,}/${repo,,}
+          }
+          
+          validate_profile() {
+              local target=${USAIN_TARGET_REPO:-} event=${USAIN_EVENT_REPOSITORY:-} owner
+              valid_repo_slug "$target" || fail "target_repo ${REPO_SLUG_ERROR}; expected owner/repository such as denniyahh/github"
+              target=$REPO_SLUG_CANONICAL
+              valid_repo_slug "$event" || fail "event_repository ${REPO_SLUG_ERROR}; expected owner/repository such as denniyahh/github"
+              event=$REPO_SLUG_CANONICAL
+              case ${USAIN_VALIDATION_PROFILE:-} in
+                  native)
+                      [[ $target == "$event" ]] || fail native_target_repo
+                      ;;
+                  central-public)
+                      [[ $event == denniyahh/test-runner-public && ${USAIN_EVENT_PRIVATE:-} == false ]] || fail public_runner
+                      ;;
+                  central-private)
+                      [[ $event == denniyahhco/test-runner && ${USAIN_EVENT_PRIVATE:-} == true ]] || fail private_runner
+                      owner=${target%%/*}
+                      case $owner in denniyahh|denniyahhco) ;; *) fail private_target_owner ;; esac
+                      ;;
+                  *) fail validation_profile ;;
+              esac
+              USAIN_CANONICAL_TARGET_REPO=$target
+          }
+          
+          pinned_image() {
+              local image=$1 last tag digest
+              [[ $image =~ ^[A-Za-z0-9][A-Za-z0-9._:/@-]*$ ]] || return 1
+              if [[ $image == *@* ]]; then
+                  digest=${image#*@sha256:}
+                  [[ $image == *@sha256:* && ${#digest} == 64 && $digest =~ ^[a-fA-F0-9]{64}$ ]]
+                  return
+              fi
+              last=${image##*/}; [[ $last == *:* ]] || return 1; tag=${last##*:}
+              [[ -n $tag && $tag != [Ll][Aa][Tt][Ee][Ss][Tt] && $tag != *:* ]]
+          }
+          
+          validate_common() {
+              single_line "${USAIN_SETUP_CMD:-}" || fail setup_cmd
+              [[ ${USAIN_EXPECTED_SHA:-} =~ ^[a-fA-F0-9]{40}$ ]] || fail expected_sha
+              [[ ${USAIN_EXPECTED_WORKFLOW_SHA:-} =~ ^[a-fA-F0-9]{40}$ ]] || fail expected_workflow_sha
+              single_line "${USAIN_TARGET_SOURCE_REF:-}" || fail target_source_ref
+              [[ ${USAIN_TARGET_SOURCE_REF:-} == refs/heads/?* ]] || fail target_source_ref
+              git check-ref-format "${USAIN_TARGET_SOURCE_REF:-}" >/dev/null 2>&1 || fail target_source_ref
+              [[ ${USAIN_RUN_TOKEN:-} =~ ^[a-f0-9]{8}-[a-f0-9]{4}-[1-5][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$ ]] || fail run_token
+              [[ -n ${USAIN_TEST_CMD//[[:space:]]/} ]] || fail cmd
+              [[ ${USAIN_SHARDS:-} =~ ^([1-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-6])$ ]] || fail shards
+              case ${USAIN_RUNNER_LABEL:-} in
+                  ubuntu-latest|ubuntu-22.04|ubuntu-24.04|ubuntu-26.04|ubuntu-slim|ubuntu-22.04-arm|ubuntu-24.04-arm|ubuntu-26.04-arm) ;;
+                  *) fail runner_label ;;
+              esac
+              case ${USAIN_CONTAINER_KIND:-} in
+                  wrapper)
+                      if [[ ${USAIN_ENV_RESOLVED:-0} == 1 ]]; then
+                          pinned_image "${USAIN_CONTAINER_IMAGE:-}" || fail wrapper_image
+                      else
+                          [[ -z ${USAIN_CONTAINER_IMAGE:-} && -z ${USAIN_SETUP_CMD:-} ]] || fail wrapper_fields
+                      fi
+                      ;;
+                  devcontainer-image) pinned_image "${USAIN_CONTAINER_IMAGE:-}" || fail container_image; [[ -z ${USAIN_SETUP_CMD:-} ]] || fail devcontainer_setup ;;
+                  suite-image) pinned_image "${USAIN_CONTAINER_IMAGE:-}" || fail container_image ;;
+                  *) fail container_kind ;;
+              esac
+          }
+          
+          validate_reporting() {
+              single_line "${USAIN_LIST_CMD:-}" || fail list_cmd
+              single_line "${USAIN_IDENTITY_FORMAT:-}" || fail identity_format
+              if [[ -z ${USAIN_LIST_CMD:-} && -z ${USAIN_IDENTITY_FORMAT:-} ]]; then
+                  [[ ${USAIN_SHARDS:-} == 1 ]] || fail identity_reporting
+                  USAIN_IDENTITY_REPORTING=false
+              else
+                  [[ -n ${USAIN_LIST_CMD//[[:space:]]/} ]] || fail list_cmd
+                  [[ ${USAIN_IDENTITY_FORMAT:-} == nul-v1 ]] || fail identity_format
+                  USAIN_IDENTITY_REPORTING=true
+              fi
+              export USAIN_IDENTITY_REPORTING
+          }
+          
+          prepare() {
+              validate_profile
+              validate_common
+              validate_reporting
+              local branch=''
+              if [[ $USAIN_VALIDATION_PROFILE != native ]]; then
+                  branch=${USAIN_TARGET_BRANCH:-}
+                  case $branch in
+                      refs/heads/*) branch=${branch#refs/heads/} ;;
+                      refs/*) fail target_branch ;;
+                  esac
+                  [[ $branch =~ ^[A-Za-z0-9._/-]+$ && $branch != refs/* ]] || fail target_branch
+                  git check-ref-format --branch "$branch" >/dev/null 2>&1 || fail target_branch
+              fi
+              local matrix='{"include":[' comma='' index
+              for ((index=0; index<USAIN_SHARDS; index++)); do
+                  matrix+="${comma}{\"index\":${index},\"count\":${USAIN_SHARDS}}"; comma=,
+              done
+              matrix+=']}'
+              printf 'target_repo=%s\n' "$USAIN_CANONICAL_TARGET_REPO" >> "${GITHUB_OUTPUT:?}"
+              if [[ -n $branch ]]; then
+                  printf 'target_branch=refs/heads/%s\n' "$branch" >> "${GITHUB_OUTPUT:?}"
+              fi
+              printf 'matrix=%s\nrunner_label=%s\nidentity_reporting=%s\n' \
+                  "$matrix" "$USAIN_RUNNER_LABEL" "$USAIN_IDENTITY_REPORTING" >> "${GITHUB_OUTPUT:?}"
+          }
+          
+          resolve() {
+              validate_common
+              validate_reporting
+              if [[ $USAIN_CONTAINER_KIND == wrapper ]]; then select_wrapper; fi
+              valid_repo_slug "${USAIN_TARGET_REPO:-}" || fail "target_repo ${REPO_SLUG_ERROR}"
+              local target=$REPO_SLUG_CANONICAL source_ref=$USAIN_TARGET_SOURCE_REF source_ref_digest
+              source_ref_digest=$(
+                  printf '%08x%s%08x%s' "${#target}" "$target" "${#source_ref}" "$source_ref" | sha256sum
+              )
+              source_ref_digest=${source_ref_digest%% *}
+              [[ $source_ref_digest =~ ^[a-f0-9]{64}$ ]] || fail source_ref_digest
+              printf 'container_image=%s\nsetup_cmd=%s\nsource_ref_digest=%s\n' \
+                  "$USAIN_CONTAINER_IMAGE" "$USAIN_SETUP_CMD" "$source_ref_digest" >> "${GITHUB_OUTPUT:?}"
+          }
+          
+          report_path() {
+              local path=${USAIN_TEST_IDENTITIES:-} parent
+              [[ $path == */identities.nul && $path != */../* && $path != */./* ]] || fail identities_path
+              parent=${path%/identities.nul}
+              [[ -n $parent && $parent != "$path" ]] || fail identities_path
+              mkdir -p -- "$parent"
+              chmod 700 -- "$parent"
+              [[ -d $parent && ! -L $parent ]] || fail identities_path
+              : > "$path"
+              [[ -f $path && ! -L $path ]] || fail identities_path
+              USAIN_REPORT_DIRECTORY=$parent
+              export USAIN_REPORT_DIRECTORY
+          }
+          
+          discover() {
+              validate_common
+              validate_reporting
+              [[ $USAIN_IDENTITY_REPORTING == true ]] || fail identity_reporting
+              [[ -d ${USAIN_WORKLOAD:?} && ! -e $USAIN_WORKLOAD/.git && ! -L $USAIN_WORKLOAD/.git ]] || fail workload_git
+              report_path
+              export USAIN_LIST_CMD USAIN_SETUP_CMD USAIN_CONTAINER_KIND
+              docker run --rm --network none --read-only \
+                  --mount "type=bind,src=$USAIN_WORKLOAD,dst=/workspace,readonly" \
+                  --mount "type=bind,src=${USAIN_CACHE:?},dst=/usain-cache" \
+                  --mount "type=bind,src=$USAIN_REPORT_DIRECTORY,dst=/usain-report" \
+                  --workdir /workspace --env USAIN_LIST_CMD --env USAIN_SETUP_CMD \
+                  --env USAIN_CONTAINER_KIND --env USAIN_TEST_IDENTITIES=/usain-report/identities.nul \
+                  "$USAIN_CONTAINER_IMAGE" /bin/bash -lc '
+                      set -euo pipefail
+                      case $USAIN_CONTAINER_KIND in
+                        wrapper) [[ -z $USAIN_SETUP_CMD ]] || source "/workspace/$USAIN_SETUP_CMD" ;;
+                        suite-image) [[ -z $USAIN_SETUP_CMD ]] || /bin/bash -lc "$USAIN_SETUP_CMD" ;;
+                        devcontainer-image) [[ -z $USAIN_SETUP_CMD ]] ;;
+                        *) exit 1 ;;
+                      esac
+                      cd /workspace
+                      exec /bin/bash -lc "$USAIN_LIST_CMD"
+                  '
+              [[ -f $USAIN_TEST_IDENTITIES && ! -L $USAIN_TEST_IDENTITIES ]] || fail identities_missing
+          }
+          
+          select_wrapper() {
+              local selection=$USAIN_RUNNER_TEMP/usain-wrapper-selection helper=$USAIN_RUNNER_TEMP/usain-select-image
+              mkdir -m 700 -- "$selection"
+              cat > "$helper" <<'HELPER'
+          #!/bin/bash
+          set -euo pipefail
+          [[ $# -ge 1 && $# -le 2 ]]
+          printf '%s\n%s\n' "$1" "${2:-}" > /selection/result
+          HELPER
+              chmod 700 "$helper"
+              if ! docker run --rm --network none --read-only \
+                  --mount "type=bind,src=$USAIN_WORKLOAD,dst=/workspace,readonly" \
+                  --mount "type=bind,src=$selection,dst=/selection" \
+                  --mount "type=bind,src=$helper,dst=/usain/select-image,readonly" \
+                  --workdir /workspace --env USAIN_MAC_LAUNCH=/usain/select-image \
+                  "$bootstrap_image" /bin/bash scripts/check-in-container.sh --usain-mac; then
+                  wrapper_fail wrapper_selection
+              fi
+              [[ -f $selection/result && ! -L $selection/result ]] || wrapper_fail wrapper_selection
+              mapfile -t selected < "$selection/result"; [[ ${#selected[@]} -eq 2 ]] || wrapper_fail wrapper_selection
+              USAIN_CONTAINER_IMAGE=${selected[0]}; USAIN_SETUP_CMD=${selected[1]}
+              pinned_image "$USAIN_CONTAINER_IMAGE" || wrapper_fail wrapper_image
+              if [[ -n $USAIN_SETUP_CMD ]]; then
+                  valid_setup_path "$USAIN_SETUP_CMD" || wrapper_fail wrapper_setup
+              fi
+              export USAIN_CONTAINER_IMAGE USAIN_SETUP_CMD
+          }
+          
+          shard() {
+              validate_common
+              validate_reporting
+              [[ ${USAIN_SHARD_INDEX:-} =~ ^(0|[1-9][0-9]*)$ ]] || fail shard_index
+              [[ ${USAIN_SHARD_COUNT:-} == "$USAIN_SHARDS" ]] || fail shard_count
+              (( USAIN_SHARD_INDEX < USAIN_SHARD_COUNT )) || fail shard_index
+              [[ $(git -C "${GITHUB_WORKSPACE:?}" rev-parse HEAD) == "$USAIN_EXPECTED_SHA" ]] || fail wrong_sha
+              [[ -d ${USAIN_WORKLOAD:?} && ! -e $USAIN_WORKLOAD/.git && ! -L $USAIN_WORKLOAD/.git ]] || fail workload_git
+              [[ $USAIN_WORKLOAD != "$GITHUB_WORKSPACE" ]] || fail workload_alias
+              if [[ $USAIN_CONTAINER_KIND == wrapper && ${USAIN_ENV_RESOLVED:-0} != 1 ]]; then select_wrapper; fi
+              local -a report_args=()
+              if [[ $USAIN_IDENTITY_REPORTING == true ]]; then
+                  report_path
+                  report_args=(
+                      --mount "type=bind,src=$USAIN_REPORT_DIRECTORY,dst=/usain-report"
+                      --env USAIN_TEST_IDENTITIES=/usain-report/identities.nul
+                  )
+              fi
+              export USAIN_SHARD_INDEX USAIN_SHARD_COUNT USAIN_TEST_CMD USAIN_SETUP_CMD USAIN_CONTAINER_KIND
+              docker run --rm --network none --read-only \
+                  --mount "type=bind,src=$USAIN_WORKLOAD,dst=/workspace" \
+                  --mount "type=bind,src=${USAIN_CACHE:?},dst=/usain-cache" --workdir /workspace \
+                  "${report_args[@]}" \
+                  --env USAIN_SHARD_INDEX --env USAIN_SHARD_COUNT --env USAIN_TEST_CMD \
+                  --env USAIN_SETUP_CMD --env USAIN_CONTAINER_KIND \
+                  "$USAIN_CONTAINER_IMAGE" /bin/bash -lc '
+                      set -euo pipefail
+                      case $USAIN_CONTAINER_KIND in
+                        wrapper) [[ -z $USAIN_SETUP_CMD ]] || source "/workspace/$USAIN_SETUP_CMD" ;;
+                        suite-image) [[ -z $USAIN_SETUP_CMD ]] || /bin/bash -lc "$USAIN_SETUP_CMD" ;;
+                        devcontainer-image) [[ -z $USAIN_SETUP_CMD ]] ;;
+                        *) exit 1 ;;
+                      esac
+                      cd /workspace
+                      exec /bin/bash -lc "$USAIN_TEST_CMD"
+                  '
+          }
+          
+          case ${1:-} in prepare) prepare ;; resolve) resolve ;; discover) discover ;; shard) shard ;; *) fail mode ;; esac
+          # USAIN_RUN_SH_END
+          USAIN_RUN_SH
+          chmod 700 "$RUNNER_TEMP/usain-run.sh"
+          "$RUNNER_TEMP/usain-run.sh" resolve
+      - name: Restore preparation dependency cache
+        if: steps.validate.outputs.identity_reporting == 'true'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ runner.temp }}/usain-cache
+          key: usain-target-${{ steps.validate.outputs.target_repo }}-ref-${{ steps.prepare-resolve.outputs.source_ref_digest }}-arch-${{ runner.arch }}-image-${{ steps.prepare-resolve.outputs.container_image }}-lock-${{ hashFiles('**/Cargo.lock') }}-shard-prepare
+      - name: Discover expected test identities
+        if: steps.validate.outputs.identity_reporting == 'true'
+        shell: bash
+        env:
+          USAIN_EXPECTED_SHA: ${{ inputs.expected_sha }}
+          USAIN_EXPECTED_WORKFLOW_SHA: ${{ inputs.expected_workflow_sha }}
+          USAIN_TARGET_SOURCE_REF: ${{ inputs.target_source_ref }}
+          USAIN_TEST_CMD: ${{ inputs.cmd }}
+          USAIN_LIST_CMD: ${{ inputs.list_cmd }}
+          USAIN_IDENTITY_FORMAT: ${{ inputs.identity_format }}
+          USAIN_SHARDS: ${{ inputs.shards }}
+          USAIN_RUN_TOKEN: ${{ inputs.run_token }}
+          USAIN_RUNNER_LABEL: ${{ inputs.runner_label }}
+          USAIN_CONTAINER_KIND: ${{ inputs.container_kind }}
+          USAIN_CONTAINER_IMAGE: ${{ steps.prepare-resolve.outputs.container_image }}
+          USAIN_SETUP_CMD: ${{ steps.prepare-resolve.outputs.setup_cmd }}
+          USAIN_ENV_RESOLVED: "1"
+          USAIN_WORKLOAD: ${{ runner.temp }}/usain-workload
+          USAIN_CACHE: ${{ runner.temp }}/usain-cache
+          USAIN_RUNNER_TEMP: ${{ runner.temp }}
+          USAIN_TEST_IDENTITIES: ${{ runner.temp }}/usain-expected/identities.nul
+        run: |
+          "$RUNNER_TEMP/usain-run.sh" discover
+      - name: Upload expected test identities
+        if: steps.validate.outputs.identity_reporting == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: usain-expected-${{ inputs.run_token }}
+          path: ${{ runner.temp }}/usain-expected/identities.nul
+          if-no-files-found: error
+          retention-days: 1
+      - name: Verify preparation Git metadata remains unchanged
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --local --null --list | sha256sum --check "$RUNNER_TEMP/usain-git-config.before"
+
+  test:
+    name: test-${{ matrix.index }}
+    needs: prepare
+    runs-on: ${{ needs.prepare.outputs.runner_label }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    steps:
+      - name: Validate anonymous public runner and source identity
+        shell: bash
+        env:
+          USAIN_EVENT_REPOSITORY: ${{ github.repository }}
+          USAIN_EVENT_PRIVATE: ${{ github.event.repository.private }}
+          USAIN_TARGET_REPO: ${{ inputs.target_repo }}
+          USAIN_TARGET_BRANCH: ${{ inputs.target_branch }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          [[ "$USAIN_EVENT_REPOSITORY" == denniyahh/test-runner-public ]]
+          [[ "$USAIN_EVENT_PRIVATE" == false ]]
+          [[ "$USAIN_TARGET_REPO" == "${USAIN_TARGET_REPO,,}" ]]
+          [[ "$USAIN_TARGET_REPO" == */* && "$USAIN_TARGET_REPO" != */*/* ]]
+          owner=${USAIN_TARGET_REPO%%/*}; repo=${USAIN_TARGET_REPO#*/}
+          [[ ${#owner} -ge 1 && ${#owner} -le 39 && ${#repo} -ge 1 && ${#repo} -le 100 ]]
+          [[ "$owner" =~ ^[a-z0-9][a-z0-9-]*[a-z0-9]$ || "$owner" =~ ^[a-z0-9]$ ]]
+          [[ "$owner" != *--* ]]
+          [[ "$repo" =~ ^[a-z0-9._-]+$ && "$repo" != . && "$repo" != .. && "$repo" != *.git ]]
+          [[ "$USAIN_TARGET_BRANCH" =~ ^refs/heads/[A-Za-z0-9._/-]+$ ]]
+          [[ "$USAIN_TARGET_BRANCH" != *..* ]]
+      - name: Fetch exact public source anonymously
+        shell: bash
+        env:
+          USAIN_TARGET_REPO: ${{ inputs.target_repo }}
+          USAIN_TARGET_BRANCH: ${{ inputs.target_branch }}
+          USAIN_EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          set -euo pipefail
+          isolated_home=$RUNNER_TEMP/usain-anonymous-home
+          mkdir -m 700 -- "$isolated_home"
+          public_git() {
+            env -i HOME="$isolated_home" PATH=/usr/bin:/bin \
+              GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 \
+              git -C "$GITHUB_WORKSPACE" -c credential.helper= -c http.extraheader= \
+              -c core.hooksPath=/dev/null "$@"
+          }
+          public_git init --quiet --template=
+          public_git fetch --no-tags --depth=1 \
+            "https://github.com/${USAIN_TARGET_REPO}.git" "$USAIN_TARGET_BRANCH"
+          fetched_sha=$(public_git rev-parse FETCH_HEAD)
+          [[ "$fetched_sha" == "$USAIN_EXPECTED_SHA" ]]
+          public_git checkout --detach --force "$USAIN_EXPECTED_SHA"
+      - name: Verify exact source before caches or workload
+        shell: bash
+        env:
+          USAIN_EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          set -euo pipefail
+          [[ $(git rev-parse HEAD) == "$USAIN_EXPECTED_SHA" ]]
+          git config --local --null --list | sha256sum > "$RUNNER_TEMP/usain-git-config.before"
+      - name: Materialize Git-free writable workload
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf -- "$RUNNER_TEMP/usain-workload"
+          mkdir -m 700 -- "$RUNNER_TEMP/usain-workload"
+          tar --exclude=.git -cf - . | tar -xf - -C "$RUNNER_TEMP/usain-workload"
+          [[ ! -e "$RUNNER_TEMP/usain-workload/.git" ]]
+      - name: Resolve validated environment before cache restoration
+        id: resolve
+        shell: bash
+        env:
+          USAIN_RUN_TOKEN: ${{ inputs.run_token }}
+          USAIN_EXPECTED_SHA: ${{ inputs.expected_sha }}
+          USAIN_TARGET_REPO: ${{ inputs.target_repo }}
+          USAIN_EXPECTED_WORKFLOW_SHA: ${{ inputs.expected_workflow_sha }}
+          USAIN_TARGET_SOURCE_REF: ${{ inputs.target_source_ref }}
+          USAIN_TEST_CMD: ${{ inputs.cmd }}
+          USAIN_LIST_CMD: ${{ inputs.list_cmd }}
+          USAIN_IDENTITY_FORMAT: ${{ inputs.identity_format }}
+          USAIN_SHARDS: ${{ inputs.shards }}
+          USAIN_RUNNER_LABEL: ${{ inputs.runner_label }}
+          USAIN_CONTAINER_KIND: ${{ inputs.container_kind }}
+          USAIN_CONTAINER_IMAGE: ${{ inputs.container_image }}
+          USAIN_SETUP_CMD: ${{ inputs.setup_cmd }}
+          USAIN_WORKLOAD: ${{ runner.temp }}/usain-workload
+          USAIN_RUNNER_TEMP: ${{ runner.temp }}
+        run: |
+          cat > "$RUNNER_TEMP/usain-run.sh" <<'USAIN_RUN_SH'
+          # USAIN_RUN_SH_BEGIN
+          #!/bin/bash
+          set -euo pipefail
+          export LC_ALL=C
+          
+          readonly bootstrap_image='ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391'
+          
+          fail() { printf 'usain workflow validation: %s\n' "$1" >&2; exit 1; }
+          
+          single_line() { [[ $1 != *$'\n'* && $1 != *$'\r'* ]]; }
+          
+          wrapper_fail() { fail "$1; see docs/MAC-WRAPPER.md for the supported wrapper contract"; }
+          
+          valid_setup_path() {
+              local remaining=$1 component current=$USAIN_WORKLOAD
+              [[ -n $remaining && $remaining != /* && $remaining != */ && $remaining != *//* ]] || return 1
+              while [[ $remaining == */* ]]; do
+                  component=${remaining%%/*}; remaining=${remaining#*/}
+                  [[ -n $component && $component != . && $component != .. ]] || return 1
+                  current=$current/$component
+                  [[ ! -L $current && -d $current ]] || return 1
+              done
+              [[ -n $remaining && $remaining != . && $remaining != .. ]] || return 1
+              current=$current/$remaining
+              [[ ! -L $current && -f $current ]]
+          }
+          
+          valid_repo_slug() {
+              local value=$1 owner repo
+              REPO_SLUG_ERROR=shape
+              REPO_SLUG_CANONICAL=''
+              [[ $value == */* && $value != */*/* ]] || return 1
+              owner=${value%%/*}; repo=${value#*/}
+              REPO_SLUG_ERROR=owner
+              [[ ${#owner} -ge 1 && ${#owner} -le 39 ]] || return 1
+              [[ $owner =~ ^[A-Za-z0-9][A-Za-z0-9-]*[A-Za-z0-9]$ || $owner =~ ^[A-Za-z0-9]$ ]] || return 1
+              [[ $owner != *--* ]] || return 1
+              REPO_SLUG_ERROR=suffix
+              [[ ${repo,,} != *.git ]] || return 1
+              REPO_SLUG_ERROR=repository
+              [[ ${#repo} -ge 1 && ${#repo} -le 100 ]] || return 1
+              [[ $repo =~ ^[A-Za-z0-9._-]+$ && $repo != . && $repo != .. ]] || return 1
+              REPO_SLUG_CANONICAL=${owner,,}/${repo,,}
+          }
+          
+          validate_profile() {
+              local target=${USAIN_TARGET_REPO:-} event=${USAIN_EVENT_REPOSITORY:-} owner
+              valid_repo_slug "$target" || fail "target_repo ${REPO_SLUG_ERROR}; expected owner/repository such as denniyahh/github"
+              target=$REPO_SLUG_CANONICAL
+              valid_repo_slug "$event" || fail "event_repository ${REPO_SLUG_ERROR}; expected owner/repository such as denniyahh/github"
+              event=$REPO_SLUG_CANONICAL
+              case ${USAIN_VALIDATION_PROFILE:-} in
+                  native)
+                      [[ $target == "$event" ]] || fail native_target_repo
+                      ;;
+                  central-public)
+                      [[ $event == denniyahh/test-runner-public && ${USAIN_EVENT_PRIVATE:-} == false ]] || fail public_runner
+                      ;;
+                  central-private)
+                      [[ $event == denniyahhco/test-runner && ${USAIN_EVENT_PRIVATE:-} == true ]] || fail private_runner
+                      owner=${target%%/*}
+                      case $owner in denniyahh|denniyahhco) ;; *) fail private_target_owner ;; esac
+                      ;;
+                  *) fail validation_profile ;;
+              esac
+              USAIN_CANONICAL_TARGET_REPO=$target
+          }
+          
+          pinned_image() {
+              local image=$1 last tag digest
+              [[ $image =~ ^[A-Za-z0-9][A-Za-z0-9._:/@-]*$ ]] || return 1
+              if [[ $image == *@* ]]; then
+                  digest=${image#*@sha256:}
+                  [[ $image == *@sha256:* && ${#digest} == 64 && $digest =~ ^[a-fA-F0-9]{64}$ ]]
+                  return
+              fi
+              last=${image##*/}; [[ $last == *:* ]] || return 1; tag=${last##*:}
+              [[ -n $tag && $tag != [Ll][Aa][Tt][Ee][Ss][Tt] && $tag != *:* ]]
+          }
+          
+          validate_common() {
+              single_line "${USAIN_SETUP_CMD:-}" || fail setup_cmd
+              [[ ${USAIN_EXPECTED_SHA:-} =~ ^[a-fA-F0-9]{40}$ ]] || fail expected_sha
+              [[ ${USAIN_EXPECTED_WORKFLOW_SHA:-} =~ ^[a-fA-F0-9]{40}$ ]] || fail expected_workflow_sha
+              single_line "${USAIN_TARGET_SOURCE_REF:-}" || fail target_source_ref
+              [[ ${USAIN_TARGET_SOURCE_REF:-} == refs/heads/?* ]] || fail target_source_ref
+              git check-ref-format "${USAIN_TARGET_SOURCE_REF:-}" >/dev/null 2>&1 || fail target_source_ref
+              [[ ${USAIN_RUN_TOKEN:-} =~ ^[a-f0-9]{8}-[a-f0-9]{4}-[1-5][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$ ]] || fail run_token
+              [[ -n ${USAIN_TEST_CMD//[[:space:]]/} ]] || fail cmd
+              [[ ${USAIN_SHARDS:-} =~ ^([1-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-6])$ ]] || fail shards
+              case ${USAIN_RUNNER_LABEL:-} in
+                  ubuntu-latest|ubuntu-22.04|ubuntu-24.04|ubuntu-26.04|ubuntu-slim|ubuntu-22.04-arm|ubuntu-24.04-arm|ubuntu-26.04-arm) ;;
+                  *) fail runner_label ;;
+              esac
+              case ${USAIN_CONTAINER_KIND:-} in
+                  wrapper)
+                      if [[ ${USAIN_ENV_RESOLVED:-0} == 1 ]]; then
+                          pinned_image "${USAIN_CONTAINER_IMAGE:-}" || fail wrapper_image
+                      else
+                          [[ -z ${USAIN_CONTAINER_IMAGE:-} && -z ${USAIN_SETUP_CMD:-} ]] || fail wrapper_fields
+                      fi
+                      ;;
+                  devcontainer-image) pinned_image "${USAIN_CONTAINER_IMAGE:-}" || fail container_image; [[ -z ${USAIN_SETUP_CMD:-} ]] || fail devcontainer_setup ;;
+                  suite-image) pinned_image "${USAIN_CONTAINER_IMAGE:-}" || fail container_image ;;
+                  *) fail container_kind ;;
+              esac
+          }
+          
+          validate_reporting() {
+              single_line "${USAIN_LIST_CMD:-}" || fail list_cmd
+              single_line "${USAIN_IDENTITY_FORMAT:-}" || fail identity_format
+              if [[ -z ${USAIN_LIST_CMD:-} && -z ${USAIN_IDENTITY_FORMAT:-} ]]; then
+                  [[ ${USAIN_SHARDS:-} == 1 ]] || fail identity_reporting
+                  USAIN_IDENTITY_REPORTING=false
+              else
+                  [[ -n ${USAIN_LIST_CMD//[[:space:]]/} ]] || fail list_cmd
+                  [[ ${USAIN_IDENTITY_FORMAT:-} == nul-v1 ]] || fail identity_format
+                  USAIN_IDENTITY_REPORTING=true
+              fi
+              export USAIN_IDENTITY_REPORTING
+          }
+          
+          prepare() {
+              validate_profile
+              validate_common
+              validate_reporting
+              local branch=''
+              if [[ $USAIN_VALIDATION_PROFILE != native ]]; then
+                  branch=${USAIN_TARGET_BRANCH:-}
+                  case $branch in
+                      refs/heads/*) branch=${branch#refs/heads/} ;;
+                      refs/*) fail target_branch ;;
+                  esac
+                  [[ $branch =~ ^[A-Za-z0-9._/-]+$ && $branch != refs/* ]] || fail target_branch
+                  git check-ref-format --branch "$branch" >/dev/null 2>&1 || fail target_branch
+              fi
+              local matrix='{"include":[' comma='' index
+              for ((index=0; index<USAIN_SHARDS; index++)); do
+                  matrix+="${comma}{\"index\":${index},\"count\":${USAIN_SHARDS}}"; comma=,
+              done
+              matrix+=']}'
+              printf 'target_repo=%s\n' "$USAIN_CANONICAL_TARGET_REPO" >> "${GITHUB_OUTPUT:?}"
+              if [[ -n $branch ]]; then
+                  printf 'target_branch=refs/heads/%s\n' "$branch" >> "${GITHUB_OUTPUT:?}"
+              fi
+              printf 'matrix=%s\nrunner_label=%s\nidentity_reporting=%s\n' \
+                  "$matrix" "$USAIN_RUNNER_LABEL" "$USAIN_IDENTITY_REPORTING" >> "${GITHUB_OUTPUT:?}"
+          }
+          
+          resolve() {
+              validate_common
+              validate_reporting
+              if [[ $USAIN_CONTAINER_KIND == wrapper ]]; then select_wrapper; fi
+              valid_repo_slug "${USAIN_TARGET_REPO:-}" || fail "target_repo ${REPO_SLUG_ERROR}"
+              local target=$REPO_SLUG_CANONICAL source_ref=$USAIN_TARGET_SOURCE_REF source_ref_digest
+              source_ref_digest=$(
+                  printf '%08x%s%08x%s' "${#target}" "$target" "${#source_ref}" "$source_ref" | sha256sum
+              )
+              source_ref_digest=${source_ref_digest%% *}
+              [[ $source_ref_digest =~ ^[a-f0-9]{64}$ ]] || fail source_ref_digest
+              printf 'container_image=%s\nsetup_cmd=%s\nsource_ref_digest=%s\n' \
+                  "$USAIN_CONTAINER_IMAGE" "$USAIN_SETUP_CMD" "$source_ref_digest" >> "${GITHUB_OUTPUT:?}"
+          }
+          
+          report_path() {
+              local path=${USAIN_TEST_IDENTITIES:-} parent
+              [[ $path == */identities.nul && $path != */../* && $path != */./* ]] || fail identities_path
+              parent=${path%/identities.nul}
+              [[ -n $parent && $parent != "$path" ]] || fail identities_path
+              mkdir -p -- "$parent"
+              chmod 700 -- "$parent"
+              [[ -d $parent && ! -L $parent ]] || fail identities_path
+              : > "$path"
+              [[ -f $path && ! -L $path ]] || fail identities_path
+              USAIN_REPORT_DIRECTORY=$parent
+              export USAIN_REPORT_DIRECTORY
+          }
+          
+          discover() {
+              validate_common
+              validate_reporting
+              [[ $USAIN_IDENTITY_REPORTING == true ]] || fail identity_reporting
+              [[ -d ${USAIN_WORKLOAD:?} && ! -e $USAIN_WORKLOAD/.git && ! -L $USAIN_WORKLOAD/.git ]] || fail workload_git
+              report_path
+              export USAIN_LIST_CMD USAIN_SETUP_CMD USAIN_CONTAINER_KIND
+              docker run --rm --network none --read-only \
+                  --mount "type=bind,src=$USAIN_WORKLOAD,dst=/workspace,readonly" \
+                  --mount "type=bind,src=${USAIN_CACHE:?},dst=/usain-cache" \
+                  --mount "type=bind,src=$USAIN_REPORT_DIRECTORY,dst=/usain-report" \
+                  --workdir /workspace --env USAIN_LIST_CMD --env USAIN_SETUP_CMD \
+                  --env USAIN_CONTAINER_KIND --env USAIN_TEST_IDENTITIES=/usain-report/identities.nul \
+                  "$USAIN_CONTAINER_IMAGE" /bin/bash -lc '
+                      set -euo pipefail
+                      case $USAIN_CONTAINER_KIND in
+                        wrapper) [[ -z $USAIN_SETUP_CMD ]] || source "/workspace/$USAIN_SETUP_CMD" ;;
+                        suite-image) [[ -z $USAIN_SETUP_CMD ]] || /bin/bash -lc "$USAIN_SETUP_CMD" ;;
+                        devcontainer-image) [[ -z $USAIN_SETUP_CMD ]] ;;
+                        *) exit 1 ;;
+                      esac
+                      cd /workspace
+                      exec /bin/bash -lc "$USAIN_LIST_CMD"
+                  '
+              [[ -f $USAIN_TEST_IDENTITIES && ! -L $USAIN_TEST_IDENTITIES ]] || fail identities_missing
+          }
+          
+          select_wrapper() {
+              local selection=$USAIN_RUNNER_TEMP/usain-wrapper-selection helper=$USAIN_RUNNER_TEMP/usain-select-image
+              mkdir -m 700 -- "$selection"
+              cat > "$helper" <<'HELPER'
+          #!/bin/bash
+          set -euo pipefail
+          [[ $# -ge 1 && $# -le 2 ]]
+          printf '%s\n%s\n' "$1" "${2:-}" > /selection/result
+          HELPER
+              chmod 700 "$helper"
+              if ! docker run --rm --network none --read-only \
+                  --mount "type=bind,src=$USAIN_WORKLOAD,dst=/workspace,readonly" \
+                  --mount "type=bind,src=$selection,dst=/selection" \
+                  --mount "type=bind,src=$helper,dst=/usain/select-image,readonly" \
+                  --workdir /workspace --env USAIN_MAC_LAUNCH=/usain/select-image \
+                  "$bootstrap_image" /bin/bash scripts/check-in-container.sh --usain-mac; then
+                  wrapper_fail wrapper_selection
+              fi
+              [[ -f $selection/result && ! -L $selection/result ]] || wrapper_fail wrapper_selection
+              mapfile -t selected < "$selection/result"; [[ ${#selected[@]} -eq 2 ]] || wrapper_fail wrapper_selection
+              USAIN_CONTAINER_IMAGE=${selected[0]}; USAIN_SETUP_CMD=${selected[1]}
+              pinned_image "$USAIN_CONTAINER_IMAGE" || wrapper_fail wrapper_image
+              if [[ -n $USAIN_SETUP_CMD ]]; then
+                  valid_setup_path "$USAIN_SETUP_CMD" || wrapper_fail wrapper_setup
+              fi
+              export USAIN_CONTAINER_IMAGE USAIN_SETUP_CMD
+          }
+          
+          shard() {
+              validate_common
+              validate_reporting
+              [[ ${USAIN_SHARD_INDEX:-} =~ ^(0|[1-9][0-9]*)$ ]] || fail shard_index
+              [[ ${USAIN_SHARD_COUNT:-} == "$USAIN_SHARDS" ]] || fail shard_count
+              (( USAIN_SHARD_INDEX < USAIN_SHARD_COUNT )) || fail shard_index
+              [[ $(git -C "${GITHUB_WORKSPACE:?}" rev-parse HEAD) == "$USAIN_EXPECTED_SHA" ]] || fail wrong_sha
+              [[ -d ${USAIN_WORKLOAD:?} && ! -e $USAIN_WORKLOAD/.git && ! -L $USAIN_WORKLOAD/.git ]] || fail workload_git
+              [[ $USAIN_WORKLOAD != "$GITHUB_WORKSPACE" ]] || fail workload_alias
+              if [[ $USAIN_CONTAINER_KIND == wrapper && ${USAIN_ENV_RESOLVED:-0} != 1 ]]; then select_wrapper; fi
+              local -a report_args=()
+              if [[ $USAIN_IDENTITY_REPORTING == true ]]; then
+                  report_path
+                  report_args=(
+                      --mount "type=bind,src=$USAIN_REPORT_DIRECTORY,dst=/usain-report"
+                      --env USAIN_TEST_IDENTITIES=/usain-report/identities.nul
+                  )
+              fi
+              export USAIN_SHARD_INDEX USAIN_SHARD_COUNT USAIN_TEST_CMD USAIN_SETUP_CMD USAIN_CONTAINER_KIND
+              docker run --rm --network none --read-only \
+                  --mount "type=bind,src=$USAIN_WORKLOAD,dst=/workspace" \
+                  --mount "type=bind,src=${USAIN_CACHE:?},dst=/usain-cache" --workdir /workspace \
+                  "${report_args[@]}" \
+                  --env USAIN_SHARD_INDEX --env USAIN_SHARD_COUNT --env USAIN_TEST_CMD \
+                  --env USAIN_SETUP_CMD --env USAIN_CONTAINER_KIND \
+                  "$USAIN_CONTAINER_IMAGE" /bin/bash -lc '
+                      set -euo pipefail
+                      case $USAIN_CONTAINER_KIND in
+                        wrapper) [[ -z $USAIN_SETUP_CMD ]] || source "/workspace/$USAIN_SETUP_CMD" ;;
+                        suite-image) [[ -z $USAIN_SETUP_CMD ]] || /bin/bash -lc "$USAIN_SETUP_CMD" ;;
+                        devcontainer-image) [[ -z $USAIN_SETUP_CMD ]] ;;
+                        *) exit 1 ;;
+                      esac
+                      cd /workspace
+                      exec /bin/bash -lc "$USAIN_TEST_CMD"
+                  '
+          }
+          
+          case ${1:-} in prepare) prepare ;; resolve) resolve ;; discover) discover ;; shard) shard ;; *) fail mode ;; esac
+          # USAIN_RUN_SH_END
+          USAIN_RUN_SH
+          chmod 700 "$RUNNER_TEMP/usain-run.sh"
+          "$RUNNER_TEMP/usain-run.sh" resolve
+      - name: Restore dependency cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ runner.temp }}/usain-cache
+          key: usain-target-${{ needs.prepare.outputs.target_repo }}-ref-${{ steps.resolve.outputs.source_ref_digest }}-arch-${{ runner.arch }}-image-${{ steps.resolve.outputs.container_image }}-lock-${{ hashFiles('**/Cargo.lock') }}-shard-${{ matrix.index }}
+      - name: Run validated shard in selected container
+        shell: bash
+        env:
+          USAIN_RUN_TOKEN: ${{ inputs.run_token }}
+          USAIN_EXPECTED_SHA: ${{ inputs.expected_sha }}
+          USAIN_EXPECTED_WORKFLOW_SHA: ${{ inputs.expected_workflow_sha }}
+          USAIN_TARGET_SOURCE_REF: ${{ inputs.target_source_ref }}
+          USAIN_TEST_CMD: ${{ inputs.cmd }}
+          USAIN_LIST_CMD: ${{ inputs.list_cmd }}
+          USAIN_IDENTITY_FORMAT: ${{ inputs.identity_format }}
+          USAIN_SHARDS: ${{ inputs.shards }}
+          USAIN_RUNNER_LABEL: ${{ inputs.runner_label }}
+          USAIN_CONTAINER_KIND: ${{ inputs.container_kind }}
+          USAIN_CONTAINER_IMAGE: ${{ steps.resolve.outputs.container_image }}
+          USAIN_SETUP_CMD: ${{ steps.resolve.outputs.setup_cmd }}
+          USAIN_ENV_RESOLVED: "1"
+          USAIN_SHARD_INDEX: ${{ matrix.index }}
+          USAIN_SHARD_COUNT: ${{ matrix.count }}
+          USAIN_WORKLOAD: ${{ runner.temp }}/usain-workload
+          USAIN_CACHE: ${{ runner.temp }}/usain-cache
+          USAIN_RUNNER_TEMP: ${{ runner.temp }}
+          USAIN_TEST_IDENTITIES: ${{ runner.temp }}/usain-actual/${{ matrix.index }}/identities.nul
+        run: |
+          cat > "$RUNNER_TEMP/usain-run.sh" <<'USAIN_RUN_SH'
+          # USAIN_RUN_SH_BEGIN
+          #!/bin/bash
+          set -euo pipefail
+          export LC_ALL=C
+          
+          readonly bootstrap_image='ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391'
+          
+          fail() { printf 'usain workflow validation: %s\n' "$1" >&2; exit 1; }
+          
+          single_line() { [[ $1 != *$'\n'* && $1 != *$'\r'* ]]; }
+          
+          wrapper_fail() { fail "$1; see docs/MAC-WRAPPER.md for the supported wrapper contract"; }
+          
+          valid_setup_path() {
+              local remaining=$1 component current=$USAIN_WORKLOAD
+              [[ -n $remaining && $remaining != /* && $remaining != */ && $remaining != *//* ]] || return 1
+              while [[ $remaining == */* ]]; do
+                  component=${remaining%%/*}; remaining=${remaining#*/}
+                  [[ -n $component && $component != . && $component != .. ]] || return 1
+                  current=$current/$component
+                  [[ ! -L $current && -d $current ]] || return 1
+              done
+              [[ -n $remaining && $remaining != . && $remaining != .. ]] || return 1
+              current=$current/$remaining
+              [[ ! -L $current && -f $current ]]
+          }
+          
+          valid_repo_slug() {
+              local value=$1 owner repo
+              REPO_SLUG_ERROR=shape
+              REPO_SLUG_CANONICAL=''
+              [[ $value == */* && $value != */*/* ]] || return 1
+              owner=${value%%/*}; repo=${value#*/}
+              REPO_SLUG_ERROR=owner
+              [[ ${#owner} -ge 1 && ${#owner} -le 39 ]] || return 1
+              [[ $owner =~ ^[A-Za-z0-9][A-Za-z0-9-]*[A-Za-z0-9]$ || $owner =~ ^[A-Za-z0-9]$ ]] || return 1
+              [[ $owner != *--* ]] || return 1
+              REPO_SLUG_ERROR=suffix
+              [[ ${repo,,} != *.git ]] || return 1
+              REPO_SLUG_ERROR=repository
+              [[ ${#repo} -ge 1 && ${#repo} -le 100 ]] || return 1
+              [[ $repo =~ ^[A-Za-z0-9._-]+$ && $repo != . && $repo != .. ]] || return 1
+              REPO_SLUG_CANONICAL=${owner,,}/${repo,,}
+          }
+          
+          validate_profile() {
+              local target=${USAIN_TARGET_REPO:-} event=${USAIN_EVENT_REPOSITORY:-} owner
+              valid_repo_slug "$target" || fail "target_repo ${REPO_SLUG_ERROR}; expected owner/repository such as denniyahh/github"
+              target=$REPO_SLUG_CANONICAL
+              valid_repo_slug "$event" || fail "event_repository ${REPO_SLUG_ERROR}; expected owner/repository such as denniyahh/github"
+              event=$REPO_SLUG_CANONICAL
+              case ${USAIN_VALIDATION_PROFILE:-} in
+                  native)
+                      [[ $target == "$event" ]] || fail native_target_repo
+                      ;;
+                  central-public)
+                      [[ $event == denniyahh/test-runner-public && ${USAIN_EVENT_PRIVATE:-} == false ]] || fail public_runner
+                      ;;
+                  central-private)
+                      [[ $event == denniyahhco/test-runner && ${USAIN_EVENT_PRIVATE:-} == true ]] || fail private_runner
+                      owner=${target%%/*}
+                      case $owner in denniyahh|denniyahhco) ;; *) fail private_target_owner ;; esac
+                      ;;
+                  *) fail validation_profile ;;
+              esac
+              USAIN_CANONICAL_TARGET_REPO=$target
+          }
+          
+          pinned_image() {
+              local image=$1 last tag digest
+              [[ $image =~ ^[A-Za-z0-9][A-Za-z0-9._:/@-]*$ ]] || return 1
+              if [[ $image == *@* ]]; then
+                  digest=${image#*@sha256:}
+                  [[ $image == *@sha256:* && ${#digest} == 64 && $digest =~ ^[a-fA-F0-9]{64}$ ]]
+                  return
+              fi
+              last=${image##*/}; [[ $last == *:* ]] || return 1; tag=${last##*:}
+              [[ -n $tag && $tag != [Ll][Aa][Tt][Ee][Ss][Tt] && $tag != *:* ]]
+          }
+          
+          validate_common() {
+              single_line "${USAIN_SETUP_CMD:-}" || fail setup_cmd
+              [[ ${USAIN_EXPECTED_SHA:-} =~ ^[a-fA-F0-9]{40}$ ]] || fail expected_sha
+              [[ ${USAIN_EXPECTED_WORKFLOW_SHA:-} =~ ^[a-fA-F0-9]{40}$ ]] || fail expected_workflow_sha
+              single_line "${USAIN_TARGET_SOURCE_REF:-}" || fail target_source_ref
+              [[ ${USAIN_TARGET_SOURCE_REF:-} == refs/heads/?* ]] || fail target_source_ref
+              git check-ref-format "${USAIN_TARGET_SOURCE_REF:-}" >/dev/null 2>&1 || fail target_source_ref
+              [[ ${USAIN_RUN_TOKEN:-} =~ ^[a-f0-9]{8}-[a-f0-9]{4}-[1-5][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$ ]] || fail run_token
+              [[ -n ${USAIN_TEST_CMD//[[:space:]]/} ]] || fail cmd
+              [[ ${USAIN_SHARDS:-} =~ ^([1-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-6])$ ]] || fail shards
+              case ${USAIN_RUNNER_LABEL:-} in
+                  ubuntu-latest|ubuntu-22.04|ubuntu-24.04|ubuntu-26.04|ubuntu-slim|ubuntu-22.04-arm|ubuntu-24.04-arm|ubuntu-26.04-arm) ;;
+                  *) fail runner_label ;;
+              esac
+              case ${USAIN_CONTAINER_KIND:-} in
+                  wrapper)
+                      if [[ ${USAIN_ENV_RESOLVED:-0} == 1 ]]; then
+                          pinned_image "${USAIN_CONTAINER_IMAGE:-}" || fail wrapper_image
+                      else
+                          [[ -z ${USAIN_CONTAINER_IMAGE:-} && -z ${USAIN_SETUP_CMD:-} ]] || fail wrapper_fields
+                      fi
+                      ;;
+                  devcontainer-image) pinned_image "${USAIN_CONTAINER_IMAGE:-}" || fail container_image; [[ -z ${USAIN_SETUP_CMD:-} ]] || fail devcontainer_setup ;;
+                  suite-image) pinned_image "${USAIN_CONTAINER_IMAGE:-}" || fail container_image ;;
+                  *) fail container_kind ;;
+              esac
+          }
+          
+          validate_reporting() {
+              single_line "${USAIN_LIST_CMD:-}" || fail list_cmd
+              single_line "${USAIN_IDENTITY_FORMAT:-}" || fail identity_format
+              if [[ -z ${USAIN_LIST_CMD:-} && -z ${USAIN_IDENTITY_FORMAT:-} ]]; then
+                  [[ ${USAIN_SHARDS:-} == 1 ]] || fail identity_reporting
+                  USAIN_IDENTITY_REPORTING=false
+              else
+                  [[ -n ${USAIN_LIST_CMD//[[:space:]]/} ]] || fail list_cmd
+                  [[ ${USAIN_IDENTITY_FORMAT:-} == nul-v1 ]] || fail identity_format
+                  USAIN_IDENTITY_REPORTING=true
+              fi
+              export USAIN_IDENTITY_REPORTING
+          }
+          
+          prepare() {
+              validate_profile
+              validate_common
+              validate_reporting
+              local branch=''
+              if [[ $USAIN_VALIDATION_PROFILE != native ]]; then
+                  branch=${USAIN_TARGET_BRANCH:-}
+                  case $branch in
+                      refs/heads/*) branch=${branch#refs/heads/} ;;
+                      refs/*) fail target_branch ;;
+                  esac
+                  [[ $branch =~ ^[A-Za-z0-9._/-]+$ && $branch != refs/* ]] || fail target_branch
+                  git check-ref-format --branch "$branch" >/dev/null 2>&1 || fail target_branch
+              fi
+              local matrix='{"include":[' comma='' index
+              for ((index=0; index<USAIN_SHARDS; index++)); do
+                  matrix+="${comma}{\"index\":${index},\"count\":${USAIN_SHARDS}}"; comma=,
+              done
+              matrix+=']}'
+              printf 'target_repo=%s\n' "$USAIN_CANONICAL_TARGET_REPO" >> "${GITHUB_OUTPUT:?}"
+              if [[ -n $branch ]]; then
+                  printf 'target_branch=refs/heads/%s\n' "$branch" >> "${GITHUB_OUTPUT:?}"
+              fi
+              printf 'matrix=%s\nrunner_label=%s\nidentity_reporting=%s\n' \
+                  "$matrix" "$USAIN_RUNNER_LABEL" "$USAIN_IDENTITY_REPORTING" >> "${GITHUB_OUTPUT:?}"
+          }
+          
+          resolve() {
+              validate_common
+              validate_reporting
+              if [[ $USAIN_CONTAINER_KIND == wrapper ]]; then select_wrapper; fi
+              valid_repo_slug "${USAIN_TARGET_REPO:-}" || fail "target_repo ${REPO_SLUG_ERROR}"
+              local target=$REPO_SLUG_CANONICAL source_ref=$USAIN_TARGET_SOURCE_REF source_ref_digest
+              source_ref_digest=$(
+                  printf '%08x%s%08x%s' "${#target}" "$target" "${#source_ref}" "$source_ref" | sha256sum
+              )
+              source_ref_digest=${source_ref_digest%% *}
+              [[ $source_ref_digest =~ ^[a-f0-9]{64}$ ]] || fail source_ref_digest
+              printf 'container_image=%s\nsetup_cmd=%s\nsource_ref_digest=%s\n' \
+                  "$USAIN_CONTAINER_IMAGE" "$USAIN_SETUP_CMD" "$source_ref_digest" >> "${GITHUB_OUTPUT:?}"
+          }
+          
+          report_path() {
+              local path=${USAIN_TEST_IDENTITIES:-} parent
+              [[ $path == */identities.nul && $path != */../* && $path != */./* ]] || fail identities_path
+              parent=${path%/identities.nul}
+              [[ -n $parent && $parent != "$path" ]] || fail identities_path
+              mkdir -p -- "$parent"
+              chmod 700 -- "$parent"
+              [[ -d $parent && ! -L $parent ]] || fail identities_path
+              : > "$path"
+              [[ -f $path && ! -L $path ]] || fail identities_path
+              USAIN_REPORT_DIRECTORY=$parent
+              export USAIN_REPORT_DIRECTORY
+          }
+          
+          discover() {
+              validate_common
+              validate_reporting
+              [[ $USAIN_IDENTITY_REPORTING == true ]] || fail identity_reporting
+              [[ -d ${USAIN_WORKLOAD:?} && ! -e $USAIN_WORKLOAD/.git && ! -L $USAIN_WORKLOAD/.git ]] || fail workload_git
+              report_path
+              export USAIN_LIST_CMD USAIN_SETUP_CMD USAIN_CONTAINER_KIND
+              docker run --rm --network none --read-only \
+                  --mount "type=bind,src=$USAIN_WORKLOAD,dst=/workspace,readonly" \
+                  --mount "type=bind,src=${USAIN_CACHE:?},dst=/usain-cache" \
+                  --mount "type=bind,src=$USAIN_REPORT_DIRECTORY,dst=/usain-report" \
+                  --workdir /workspace --env USAIN_LIST_CMD --env USAIN_SETUP_CMD \
+                  --env USAIN_CONTAINER_KIND --env USAIN_TEST_IDENTITIES=/usain-report/identities.nul \
+                  "$USAIN_CONTAINER_IMAGE" /bin/bash -lc '
+                      set -euo pipefail
+                      case $USAIN_CONTAINER_KIND in
+                        wrapper) [[ -z $USAIN_SETUP_CMD ]] || source "/workspace/$USAIN_SETUP_CMD" ;;
+                        suite-image) [[ -z $USAIN_SETUP_CMD ]] || /bin/bash -lc "$USAIN_SETUP_CMD" ;;
+                        devcontainer-image) [[ -z $USAIN_SETUP_CMD ]] ;;
+                        *) exit 1 ;;
+                      esac
+                      cd /workspace
+                      exec /bin/bash -lc "$USAIN_LIST_CMD"
+                  '
+              [[ -f $USAIN_TEST_IDENTITIES && ! -L $USAIN_TEST_IDENTITIES ]] || fail identities_missing
+          }
+          
+          select_wrapper() {
+              local selection=$USAIN_RUNNER_TEMP/usain-wrapper-selection helper=$USAIN_RUNNER_TEMP/usain-select-image
+              mkdir -m 700 -- "$selection"
+              cat > "$helper" <<'HELPER'
+          #!/bin/bash
+          set -euo pipefail
+          [[ $# -ge 1 && $# -le 2 ]]
+          printf '%s\n%s\n' "$1" "${2:-}" > /selection/result
+          HELPER
+              chmod 700 "$helper"
+              if ! docker run --rm --network none --read-only \
+                  --mount "type=bind,src=$USAIN_WORKLOAD,dst=/workspace,readonly" \
+                  --mount "type=bind,src=$selection,dst=/selection" \
+                  --mount "type=bind,src=$helper,dst=/usain/select-image,readonly" \
+                  --workdir /workspace --env USAIN_MAC_LAUNCH=/usain/select-image \
+                  "$bootstrap_image" /bin/bash scripts/check-in-container.sh --usain-mac; then
+                  wrapper_fail wrapper_selection
+              fi
+              [[ -f $selection/result && ! -L $selection/result ]] || wrapper_fail wrapper_selection
+              mapfile -t selected < "$selection/result"; [[ ${#selected[@]} -eq 2 ]] || wrapper_fail wrapper_selection
+              USAIN_CONTAINER_IMAGE=${selected[0]}; USAIN_SETUP_CMD=${selected[1]}
+              pinned_image "$USAIN_CONTAINER_IMAGE" || wrapper_fail wrapper_image
+              if [[ -n $USAIN_SETUP_CMD ]]; then
+                  valid_setup_path "$USAIN_SETUP_CMD" || wrapper_fail wrapper_setup
+              fi
+              export USAIN_CONTAINER_IMAGE USAIN_SETUP_CMD
+          }
+          
+          shard() {
+              validate_common
+              validate_reporting
+              [[ ${USAIN_SHARD_INDEX:-} =~ ^(0|[1-9][0-9]*)$ ]] || fail shard_index
+              [[ ${USAIN_SHARD_COUNT:-} == "$USAIN_SHARDS" ]] || fail shard_count
+              (( USAIN_SHARD_INDEX < USAIN_SHARD_COUNT )) || fail shard_index
+              [[ $(git -C "${GITHUB_WORKSPACE:?}" rev-parse HEAD) == "$USAIN_EXPECTED_SHA" ]] || fail wrong_sha
+              [[ -d ${USAIN_WORKLOAD:?} && ! -e $USAIN_WORKLOAD/.git && ! -L $USAIN_WORKLOAD/.git ]] || fail workload_git
+              [[ $USAIN_WORKLOAD != "$GITHUB_WORKSPACE" ]] || fail workload_alias
+              if [[ $USAIN_CONTAINER_KIND == wrapper && ${USAIN_ENV_RESOLVED:-0} != 1 ]]; then select_wrapper; fi
+              local -a report_args=()
+              if [[ $USAIN_IDENTITY_REPORTING == true ]]; then
+                  report_path
+                  report_args=(
+                      --mount "type=bind,src=$USAIN_REPORT_DIRECTORY,dst=/usain-report"
+                      --env USAIN_TEST_IDENTITIES=/usain-report/identities.nul
+                  )
+              fi
+              export USAIN_SHARD_INDEX USAIN_SHARD_COUNT USAIN_TEST_CMD USAIN_SETUP_CMD USAIN_CONTAINER_KIND
+              docker run --rm --network none --read-only \
+                  --mount "type=bind,src=$USAIN_WORKLOAD,dst=/workspace" \
+                  --mount "type=bind,src=${USAIN_CACHE:?},dst=/usain-cache" --workdir /workspace \
+                  "${report_args[@]}" \
+                  --env USAIN_SHARD_INDEX --env USAIN_SHARD_COUNT --env USAIN_TEST_CMD \
+                  --env USAIN_SETUP_CMD --env USAIN_CONTAINER_KIND \
+                  "$USAIN_CONTAINER_IMAGE" /bin/bash -lc '
+                      set -euo pipefail
+                      case $USAIN_CONTAINER_KIND in
+                        wrapper) [[ -z $USAIN_SETUP_CMD ]] || source "/workspace/$USAIN_SETUP_CMD" ;;
+                        suite-image) [[ -z $USAIN_SETUP_CMD ]] || /bin/bash -lc "$USAIN_SETUP_CMD" ;;
+                        devcontainer-image) [[ -z $USAIN_SETUP_CMD ]] ;;
+                        *) exit 1 ;;
+                      esac
+                      cd /workspace
+                      exec /bin/bash -lc "$USAIN_TEST_CMD"
+                  '
+          }
+          
+          case ${1:-} in prepare) prepare ;; resolve) resolve ;; discover) discover ;; shard) shard ;; *) fail mode ;; esac
+          # USAIN_RUN_SH_END
+          USAIN_RUN_SH
+          chmod 700 "$RUNNER_TEMP/usain-run.sh"
+          "$RUNNER_TEMP/usain-run.sh" shard
+      - name: Upload actual test identities
+        if: always() && needs.prepare.outputs.identity_reporting == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: usain-actual-${{ inputs.run_token }}-${{ matrix.index }}
+          path: ${{ runner.temp }}/usain-actual/${{ matrix.index }}/identities.nul
+          if-no-files-found: error
+          retention-days: 1
+      - name: Verify host Git metadata remains unchanged
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --local --null --list | sha256sum --check "$RUNNER_TEMP/usain-git-config.before"

@@ -1,0 +1,39 @@
+name: Runner supply chain
+
+"on":
+  push:
+  pull_request:
+  schedule:
+    - cron: '23 8 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Install checksum-verified Gitleaks
+        shell: bash
+        run: |
+          set -euo pipefail
+          download=$(mktemp -d)
+          trap 'rm -rf -- "$download"' EXIT
+          archive=gitleaks_8.30.1_linux_x64.tar.gz
+          curl --fail --silent --show-error --location --max-time 90 \
+            --output "$download/$archive" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/$archive"
+          cd "$download"
+          printf '%s  %s\n' '551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb' "$archive" | sha256sum --check --strict -
+          tar -xzf "$archive" gitleaks
+          install -Dm 0755 gitleaks "$RUNNER_TEMP/usain-tools/gitleaks"
+      - name: Scan runner workflow repository
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/usain-tools/gitleaks" git --redact --no-banner .
