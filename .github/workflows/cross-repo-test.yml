@@ -698,7 +698,7 @@ jobs:
           "$RUNNER_TEMP/usain-run.sh" resolve
       - name: Restore preparation dependency cache
         if: steps.validate.outputs.identity_reporting == 'true'
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/usain-cache
           key: usain-target-${{ steps.validate.outputs.target_repo }}-ref-${{ steps.prepare-resolve.outputs.source_ref_digest }}-arch-${{ runner.arch }}-image-${{ steps.prepare-resolve.outputs.container_image }}-lock-${{ hashFiles('**/Cargo.lock') }}-shard-prepare
@@ -1106,7 +1106,7 @@ jobs:
           chmod 700 "$RUNNER_TEMP/usain-run.sh"
           "$RUNNER_TEMP/usain-run.sh" resolve
       - name: Restore dependency cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/usain-cache
           key: usain-target-${{ needs.prepare.outputs.target_repo }}-ref-${{ steps.resolve.outputs.source_ref_digest }}-arch-${{ runner.arch }}-image-${{ steps.resolve.outputs.container_image }}-lock-${{ hashFiles('**/Cargo.lock') }}-shard-${{ matrix.index }}
