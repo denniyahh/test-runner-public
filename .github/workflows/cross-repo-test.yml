@@ -242,11 +242,25 @@ jobs:
               export USAIN_REPORT_DIRECTORY
           }
           
+          prepare_cache() {
+              local root=${USAIN_RUNNER_TEMP:-} cache=${USAIN_CACHE:-}
+              [[ $root == /* && $root != */ && $root != *//* && $root != */./* && $root != */../* &&
+                  $root != */. && $root != */.. && $root != *','* && $root != *'"'* ]] || fail cache_path
+              single_line "$root" || fail cache_path
+              [[ -d $root && ! -L $root && -O $root && $cache == "$root/usain-cache" && ! -L $cache ]] ||
+                  fail cache_path
+              if [[ ! -d $cache ]]; then
+                  mkdir -m 700 -- "$cache" || fail cache_path
+              fi
+              [[ -d $cache && ! -L $cache && -O $cache ]] || fail cache_path
+          }
+          
           discover() {
               validate_common
               validate_reporting
               [[ $USAIN_IDENTITY_REPORTING == true ]] || fail identity_reporting
               [[ -d ${USAIN_WORKLOAD:?} && ! -e $USAIN_WORKLOAD/.git && ! -L $USAIN_WORKLOAD/.git ]] || fail workload_git
+              prepare_cache
               report_path
               export USAIN_LIST_CMD USAIN_SETUP_CMD USAIN_CONTAINER_KIND
               docker run --rm --network none --read-only \
@@ -315,6 +329,7 @@ jobs:
                       --env USAIN_TEST_IDENTITIES=/usain-report/identities.nul
                   )
               fi
+              prepare_cache
               export USAIN_SHARD_INDEX USAIN_SHARD_COUNT USAIN_TEST_CMD USAIN_SETUP_CMD USAIN_CONTAINER_KIND
               docker run --rm --network none --read-only \
                   --mount "type=bind,src=$USAIN_WORKLOAD,dst=/workspace" \
@@ -598,11 +613,25 @@ jobs:
               export USAIN_REPORT_DIRECTORY
           }
           
+          prepare_cache() {
+              local root=${USAIN_RUNNER_TEMP:-} cache=${USAIN_CACHE:-}
+              [[ $root == /* && $root != */ && $root != *//* && $root != */./* && $root != */../* &&
+                  $root != */. && $root != */.. && $root != *','* && $root != *'"'* ]] || fail cache_path
+              single_line "$root" || fail cache_path
+              [[ -d $root && ! -L $root && -O $root && $cache == "$root/usain-cache" && ! -L $cache ]] ||
+                  fail cache_path
+              if [[ ! -d $cache ]]; then
+                  mkdir -m 700 -- "$cache" || fail cache_path
+              fi
+              [[ -d $cache && ! -L $cache && -O $cache ]] || fail cache_path
+          }
+          
           discover() {
               validate_common
               validate_reporting
               [[ $USAIN_IDENTITY_REPORTING == true ]] || fail identity_reporting
               [[ -d ${USAIN_WORKLOAD:?} && ! -e $USAIN_WORKLOAD/.git && ! -L $USAIN_WORKLOAD/.git ]] || fail workload_git
+              prepare_cache
               report_path
               export USAIN_LIST_CMD USAIN_SETUP_CMD USAIN_CONTAINER_KIND
               docker run --rm --network none --read-only \
@@ -671,6 +700,7 @@ jobs:
                       --env USAIN_TEST_IDENTITIES=/usain-report/identities.nul
                   )
               fi
+              prepare_cache
               export USAIN_SHARD_INDEX USAIN_SHARD_COUNT USAIN_TEST_CMD USAIN_SETUP_CMD USAIN_CONTAINER_KIND
               docker run --rm --network none --read-only \
                   --mount "type=bind,src=$USAIN_WORKLOAD,dst=/workspace" \
@@ -1007,11 +1037,25 @@ jobs:
               export USAIN_REPORT_DIRECTORY
           }
           
+          prepare_cache() {
+              local root=${USAIN_RUNNER_TEMP:-} cache=${USAIN_CACHE:-}
+              [[ $root == /* && $root != */ && $root != *//* && $root != */./* && $root != */../* &&
+                  $root != */. && $root != */.. && $root != *','* && $root != *'"'* ]] || fail cache_path
+              single_line "$root" || fail cache_path
+              [[ -d $root && ! -L $root && -O $root && $cache == "$root/usain-cache" && ! -L $cache ]] ||
+                  fail cache_path
+              if [[ ! -d $cache ]]; then
+                  mkdir -m 700 -- "$cache" || fail cache_path
+              fi
+              [[ -d $cache && ! -L $cache && -O $cache ]] || fail cache_path
+          }
+          
           discover() {
               validate_common
               validate_reporting
               [[ $USAIN_IDENTITY_REPORTING == true ]] || fail identity_reporting
               [[ -d ${USAIN_WORKLOAD:?} && ! -e $USAIN_WORKLOAD/.git && ! -L $USAIN_WORKLOAD/.git ]] || fail workload_git
+              prepare_cache
               report_path
               export USAIN_LIST_CMD USAIN_SETUP_CMD USAIN_CONTAINER_KIND
               docker run --rm --network none --read-only \
@@ -1080,6 +1124,7 @@ jobs:
                       --env USAIN_TEST_IDENTITIES=/usain-report/identities.nul
                   )
               fi
+              prepare_cache
               export USAIN_SHARD_INDEX USAIN_SHARD_COUNT USAIN_TEST_CMD USAIN_SETUP_CMD USAIN_CONTAINER_KIND
               docker run --rm --network none --read-only \
                   --mount "type=bind,src=$USAIN_WORKLOAD,dst=/workspace" \
@@ -1312,11 +1357,25 @@ jobs:
               export USAIN_REPORT_DIRECTORY
           }
           
+          prepare_cache() {
+              local root=${USAIN_RUNNER_TEMP:-} cache=${USAIN_CACHE:-}
+              [[ $root == /* && $root != */ && $root != *//* && $root != */./* && $root != */../* &&
+                  $root != */. && $root != */.. && $root != *','* && $root != *'"'* ]] || fail cache_path
+              single_line "$root" || fail cache_path
+              [[ -d $root && ! -L $root && -O $root && $cache == "$root/usain-cache" && ! -L $cache ]] ||
+                  fail cache_path
+              if [[ ! -d $cache ]]; then
+                  mkdir -m 700 -- "$cache" || fail cache_path
+              fi
+              [[ -d $cache && ! -L $cache && -O $cache ]] || fail cache_path
+          }
+          
           discover() {
               validate_common
               validate_reporting
               [[ $USAIN_IDENTITY_REPORTING == true ]] || fail identity_reporting
               [[ -d ${USAIN_WORKLOAD:?} && ! -e $USAIN_WORKLOAD/.git && ! -L $USAIN_WORKLOAD/.git ]] || fail workload_git
+              prepare_cache
               report_path
               export USAIN_LIST_CMD USAIN_SETUP_CMD USAIN_CONTAINER_KIND
               docker run --rm --network none --read-only \
@@ -1385,6 +1444,7 @@ jobs:
                       --env USAIN_TEST_IDENTITIES=/usain-report/identities.nul
                   )
               fi
+              prepare_cache
               export USAIN_SHARD_INDEX USAIN_SHARD_COUNT USAIN_TEST_CMD USAIN_SETUP_CMD USAIN_CONTAINER_KIND
               docker run --rm --network none --read-only \
                   --mount "type=bind,src=$USAIN_WORKLOAD,dst=/workspace" \
